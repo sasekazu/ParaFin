@@ -1,6 +1,6 @@
 {
   "name": "parafin",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Parametric 2D fingertip geometry generator for finite element analysis",
   "type": "module",
   "main": "./js/parafin-api.esm.js",
