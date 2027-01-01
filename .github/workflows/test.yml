@@ -1,7 +1,7 @@
 name: Test
 
-# Runs the Node tests (API test and browser/npm geometry parity test) on every
-# push to main and on every pull request.
+# Runs the Node tests (npm API test, geometry parity test, and GEO export
+# test) on every push to main and on every pull request.
 on:
   push:
     branches: [main]
@@ -10,16 +10,31 @@ on:
 permissions:
   contents: read
 
+# Cancel superseded runs for the same PR / branch.
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        # package.json declares no engines range; 22 is the version the
+        # project has used in CI, 24 is the current LTS line.
+        node-version: ['22', '24']
     steps:
       - uses: actions/checkout@v5
 
       - uses: actions/setup-node@v5
         with:
-          node-version: '22'
+          node-version: ${{ matrix.node-version }}
+          cache: 'npm'
+
+      - name: Install dependencies (lockfile-exact)
+        run: npm ci
 
       - name: Run tests
         run: npm test
