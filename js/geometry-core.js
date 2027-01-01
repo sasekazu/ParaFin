@@ -37,14 +37,19 @@
  * - λ_ed: epidermis-dermis interface wavelength
  * - h_ed: epidermis-dermis interface height
  *
- * IMPORTANT: Uses simplified ellipse scaling approximation rather than true normal offset.
- * Each tissue layer boundary is calculated by reducing the width and height of the outer
- * boundary by 2 × thickness. This is an approximation that simplifies calculations but
- * may have accuracy limitations, especially for highly eccentric ellipses.
+ * IMPORTANT: Tissue layer boundaries are true normal offsets of the finger outer ellipse E(θ).
+ * A boundary at cumulative depth T below the outer surface is E(θ) − T·n̂(θ), where n̂(θ) is the
+ * outward unit normal normalize(cosθ/rx, sinθ/ry), so every layer has constant thickness along
+ * the normal. Such a curve is not an ellipse; it is stored as points sampled uniformly in θ, and
+ * its width/height are nominal extents (outer dimension − 2T). T must stay below the minimum
+ * radius of curvature of the outer ellipse, otherwise the offset folds (see validateParameters).
  */
 
 // Small epsilon for floating-point comparisons (e.g. ridgeHeight === 0)
 const EPS = 1e-10;
+
+// Epidermis at or below this (mm) collapses at the coordinate precision of the GEO export
+const MIN_EPIDERMIS_THICKNESS = 1e-5;
 
 // Default parameter values (based on Serhat et al. 2022, Fig. 5B)
 const DEFAULT_PARAMS = {
@@ -89,6 +94,32 @@ export function getDefaultParameters() {
     return { ...DEFAULT_PARAMS };
 }
 
+// Minimum gap (mm) required between nested boundaries so that no tissue region is pinched off
+const MIN_BOUNDARY_CLEARANCE = 0.01;
+
+/**
+ * Smallest distance between two nested axis-aligned ellipses (negative when the inner one
+ * pokes out). For nested convex curves this equals the minimum over all directions of the
+ * difference between their support functions.
+ * @param {number} outerRx - Outer semi-axis along x (outer ellipse centered at the origin)
+ * @param {number} outerRy - Outer semi-axis along y
+ * @param {number} innerRx - Inner semi-axis along x
+ * @param {number} innerRy - Inner semi-axis along y
+ * @param {number} innerOffsetY - Y offset of the inner ellipse center
+ * @returns {number} Minimum clearance (mm)
+ */
+function ellipseClearance(outerRx, outerRy, innerRx, innerRy, innerOffsetY = 0) {
+    let clearance = Infinity;
+    for (let i = 0; i < 1440; i++) {
+        const phi = i * Math.PI / 720;
+        const c = Math.cos(phi);
+        const s = Math.sin(phi);
+        clearance = Math.min(clearance,
+            Math.hypot(outerRx * c, outerRy * s) - Math.hypot(innerRx * c, innerRy * s) - innerOffsetY * s);
+    }
+    return clearance;
+}
+
 /**
  * Validate parameters and return errors
  * @param {Object} params - Parameter object
@@ -101,7 +132,7 @@ export function validateParameters(params) {
     // Check if all values are numbers (skip 'mesh' sub-object)
     for (const key in params) {
         if (key === 'mesh') continue;
-        if (typeof params[key] !== 'number' || isNaN(params[key])) {
+        if (typeof params[key] !== 'number' || !isFinite(params[key])) {
             errors[key] = 'Must be a valid number';
             isValid = false;
         }
@@ -139,6 +170,12 @@ export function validateParameters(params) {
         errors.epidermisThickness = 'Cannot be negative';
         isValid = false;
     }
+    if (params.epidermisThickness >= 0 && params.epidermisThickness <= MIN_EPIDERMIS_THICKNESS) {
+        // The nail, the papillae and the ridge-bearing stratum corneum all sit on the epidermis;
+        // without it the remaining boundaries touch or cross each other.
+        errors.epidermisThickness = 'Must be greater than 0';
+        isValid = false;
+    }
     if (params.dermisThickness < 0) {
         errors.dermisThickness = 'Cannot be negative';
         isValid = false;
@@ -158,6 +195,29 @@ export function validateParameters(params) {
         isValid = false;
     }
 
+    // Fold guard for the normal-offset boundaries. An inward offset by T has a cusp and then folds
+    // over itself as soon as T reaches the smallest radius of curvature of the finger outline.
+    // For an ellipse that minimum is at the ends of the major axis: ρmin = (minor semi-axis)² /
+    // (major semi-axis). Only the shallowest offending level is reported.
+    if (isValid) {
+        const rx = params.fingerWidth / 2;
+        const ry = params.fingerHeight / 2;
+        const minCurvatureRadius = Math.min(rx, ry) ** 2 / Math.max(rx, ry);
+        const epidermisDepth = params.stratumCorneumThickness + params.epidermisThickness;
+        const levels = [
+            { depth: params.stratumCorneumThickness, keys: ['stratumCorneumThickness'] },
+            { depth: epidermisDepth + params.epidermisDermisHeight / 2, keys: ['epidermisThickness', 'epidermisDermisHeight'] },
+            { depth: epidermisDepth + params.dermisThickness, keys: ['dermisThickness'] }
+        ];
+        const folded = levels.find(level => level.depth >= minCurvatureRadius);
+        if (folded) {
+            for (const key of folded.keys) {
+                errors[key] = 'Cumulative layer depth reaches the minimum radius of curvature of the finger outline (normal offset would fold)';
+            }
+            isValid = false;
+        }
+    }
+
     // Bone placement validation (X offset fixed at 0)
     const boneOffsetX = 0;
     const boneLeftEdge = boneOffsetX - params.boneWidth / 2;
@@ -175,6 +235,21 @@ export function validateParameters(params) {
         errors.boneHeight = 'Bone extends outside finger height';
         errors.boneOffsetY = 'Bone extends outside finger height';
         isValid = false;
+    }
+
+    // The bone is exported as a hole of the subcutaneous region, so it must lie strictly
+    // inside the dermis inner boundary, not merely inside the finger outline.
+    if (isValid) {
+        const clearance = ellipseClearance(
+            params.fingerWidth / 2 - totalLayerThickness, params.fingerHeight / 2 - totalLayerThickness,
+            params.boneWidth / 2, params.boneHeight / 2, params.boneOffsetY);
+        if (clearance < MIN_BOUNDARY_CLEARANCE) {
+            const msg = 'Bone must stay inside the dermis inner boundary';
+            errors.boneWidth = msg;
+            errors.boneHeight = msg;
+            errors.boneOffsetY = msg;
+            isValid = false;
+        }
     }
 
     // Nail angle range validation
@@ -243,6 +318,36 @@ export function validateParameters(params) {
     if (params.epidermisDermisHeight > EPS && params.epidermisDermisHeight >= params.epidermisThickness) {
         errors.epidermisDermisHeight = 'Must be less than epidermis thickness';
         isValid = false;
+    }
+    // Papillae are displaced by up to h_ed / 2 towards the dermis inner boundary as well
+    if (isValid && params.epidermisDermisHeight > EPS) {
+        const outerRx = params.fingerWidth / 2 - params.stratumCorneumThickness - params.epidermisThickness;
+        const outerRy = params.fingerHeight / 2 - params.stratumCorneumThickness - params.epidermisThickness;
+        const clearance = ellipseClearance(outerRx, outerRy,
+            outerRx - params.dermisThickness, outerRy - params.dermisThickness);
+        if (clearance - params.epidermisDermisHeight / 2 < MIN_BOUNDARY_CLEARANCE) {
+            errors.epidermisDermisHeight = 'Half the height must be less than the dermis thickness';
+            isValid = false;
+        }
+    }
+
+    // Rounding up to an odd ridge / half-wave count can extend the palmar regions well beyond the
+    // requested extent (long wavelengths in particular). They must not run into the nail.
+    if (isValid) {
+        const msg = 'Rounded-up region overlaps the nail; reduce wavelength or angular extent';
+        const inner = params.stratumCorneumThickness + params.epidermisThickness;
+        if (params.fingerprintRidgeHeight > EPS && !palmarRegionFits(
+            params.fingerWidth / 2, params.fingerHeight / 2,
+            params.fingerprintAngularExtent, params.fingerprintWavelength, params.nailAngularExtent)) {
+            errors.fingerprintWavelength = msg;
+            isValid = false;
+        }
+        if (params.epidermisDermisHeight > EPS && !palmarRegionFits(
+            params.fingerWidth / 2 - inner, params.fingerHeight / 2 - inner,
+            params.epidermisDermisAngularExtent, params.epidermisDermisWavelength / 2, params.nailAngularExtent)) {
+            errors.epidermisDermisWavelength = msg;
+            isValid = false;
+        }
     }
 
     return { valid: isValid, errors };
@@ -317,6 +422,58 @@ function createEllipseBoundary(id, tissueType, centerX, centerY, width, height) 
         center: [centerX, centerY],
         width,
         height
+    };
+}
+
+/**
+ * Sample the inward normal offset of an ellipse: E(θ) − T·n̂(θ), where n̂(θ) is the outward unit
+ * normal normalize(cosθ/rx, sinθ/ry). Samples are uniform in θ (index i ↔ θ = i/totalPoints · 360°).
+ * @param {number} centerX - Center X coordinate (mm)
+ * @param {number} centerY - Center Y coordinate (mm)
+ * @param {number} rx - Semi-axis of the outer ellipse along x (mm)
+ * @param {number} ry - Semi-axis of the outer ellipse along y (mm)
+ * @param {number} thickness - Offset distance T, i.e. cumulative depth below the outer ellipse (mm)
+ * @param {number} totalPoints - Number of samples
+ * @returns {Array<{x: number, y: number}>} Sampled points (closed curve, first point not repeated)
+ */
+function sampleNormalOffsetPoints(centerX, centerY, rx, ry, thickness, totalPoints) {
+    const points = [];
+    for (let i = 0; i < totalPoints; i++) {
+        const theta = (i / totalPoints) * 2 * Math.PI;
+        const nx = Math.cos(theta) / rx;
+        const ny = Math.sin(theta) / ry;
+        const nMag = Math.sqrt(nx * nx + ny * ny);
+        points.push({
+            x: centerX + rx * Math.cos(theta) - thickness * nx / nMag,
+            y: centerY + ry * Math.sin(theta) - thickness * ny / nMag
+        });
+    }
+    return points;
+}
+
+/**
+ * Generate a boundary at constant depth below the outer ellipse (true normal offset)
+ * @param {string} id - Boundary ID
+ * @param {string} tissueType - Tissue type
+ * @param {number} centerX - Center X coordinate (mm)
+ * @param {number} centerY - Center Y coordinate (mm)
+ * @param {number} rx - Semi-axis of the outer ellipse along x (mm)
+ * @param {number} ry - Semi-axis of the outer ellipse along y (mm)
+ * @param {number} thickness - Cumulative depth below the outer ellipse (mm)
+ * @param {number} nominalWidth - Extent of the offset curve along x (mm)
+ * @param {number} nominalHeight - Extent of the offset curve along y (mm)
+ * @param {number} [totalPoints=720] - Number of samples
+ * @returns {Object} Boundary object
+ */
+function createOffsetBoundary(id, tissueType, centerX, centerY, rx, ry, thickness, nominalWidth, nominalHeight, totalPoints) {
+    return {
+        id,
+        type: 'parametric-curve',
+        tissueType,
+        center: [centerX, centerY],
+        width: nominalWidth,
+        height: nominalHeight,
+        points: sampleNormalOffsetPoints(centerX, centerY, rx, ry, thickness, totalPoints || 720)
     };
 }
 
@@ -415,6 +572,43 @@ function buildEllipseArcLengthTable(a, b) {
 }
 
 /**
+ * Same as buildEllipseArcLengthTable(), but for the inward normal offset (distance t) of the
+ * ellipse, still parameterized by the ellipse angle θ. Offsetting scales the arc-length element
+ * by (1 − t·κ(θ)), where κ(θ) = ab / (a²sin²θ + b²cos²θ)^(3/2) is the curvature of the ellipse.
+ * @param {number} a - Semi-axis of the outer ellipse along x
+ * @param {number} b - Semi-axis of the outer ellipse along y
+ * @param {number} t - Offset distance (must stay below the minimum radius of curvature)
+ * @returns {{thetas: number[], cumulativeArcLength: number[], circumference: number}}
+ */
+function buildOffsetEllipseArcLengthTable(a, b, t) {
+    const n = ARC_LENGTH_TABLE_DIVISIONS;
+    const dTheta = (2 * Math.PI) / n;
+    const thetas = new Array(n + 1);
+    const cumulativeArcLength = new Array(n + 1);
+
+    const dsdTheta = (theta) => {
+        const sinT = Math.sin(theta);
+        const cosT = Math.cos(theta);
+        const speed = Math.sqrt(a * a * sinT * sinT + b * b * cosT * cosT);
+        const curvature = a * b / (speed * speed * speed);
+        return speed * (1 - t * curvature);
+    };
+
+    thetas[0] = 0;
+    cumulativeArcLength[0] = 0;
+    let prevDeriv = dsdTheta(0);
+    for (let i = 1; i <= n; i++) {
+        const theta = i * dTheta;
+        const deriv = dsdTheta(theta);
+        cumulativeArcLength[i] = cumulativeArcLength[i - 1] + 0.5 * (prevDeriv + deriv) * dTheta;
+        thetas[i] = theta;
+        prevDeriv = deriv;
+    }
+
+    return { thetas, cumulativeArcLength, circumference: cumulativeArcLength[n] };
+}
+
+/**
  * Interpolate cumulative arc length at a given angle (degrees, normalized to [0, 360))
  * from a table built by buildEllipseArcLengthTable().
  */
@@ -468,6 +662,34 @@ function arcLengthToAngleDeg(table, s) {
 }
 
 /**
+ * Smallest odd number of `unit`-long segments covering at least arcLength
+ * (odd, so that a peak sits at the palmar center).
+ */
+function oddCountCovering(arcLength, unit) {
+    const count = Math.ceil(arcLength / unit);
+    return (count % 2 === 0) ? count + 1 : count;
+}
+
+/**
+ * Whether the palmar region, after rounding up to an odd number of units, still fits on the
+ * part of the ellipse that is not covered by the nail.
+ * @param {number} rx - Semi-axis along x
+ * @param {number} ry - Semi-axis along y
+ * @param {number} angularExtent - Requested angular extent (degrees, centered at 270°)
+ * @param {number} unit - Segment length: λ_r for ridges, λ_ed / 2 for papillae
+ * @param {number} nailExtent - Nail angular extent (degrees, centered at 90°)
+ * @returns {boolean}
+ */
+function palmarRegionFits(rx, ry, angularExtent, unit, nailExtent) {
+    const table = buildEllipseArcLengthTable(rx, ry);
+    const arcAroundPalmarCenter = (extent) =>
+        angleDegToArcLengthUnwrapped(table, 270 + extent / 2) - angleDegToArcLengthUnwrapped(table, 270 - extent / 2);
+    const actual = oddCountCovering(arcAroundPalmarCenter(angularExtent), unit) * unit;
+    // Keep 0.05° free on each side so that no near-zero-length arc remains next to the nail
+    return actual <= arcAroundPalmarCenter(360 - nailExtent - 0.1);
+}
+
+/**
  * Generate fingerprint boundary pair (outer surface and stratum corneum inner surface)
  * with phase-matched ridges to ensure constant thickness along normals.
  *
@@ -508,11 +730,9 @@ function generateFingerprintBoundariesPair(centerX, centerY, outerWidth, outerHe
     const requestedArcLength = angleDegToArcLengthUnwrapped(arcTable, requestedEndAngle) -
         angleDegToArcLengthUnwrapped(arcTable, requestedStartAngle);
 
-    // Calculate minimum ridge count to satisfy requested extent
-    const minRidgeCount = Math.ceil(requestedArcLength / wavelength);
-
-    // Round up to nearest odd number (so ridge peak is at palmar center)
-    const ridgeCount = (minRidgeCount % 2 === 0) ? minRidgeCount + 1 : minRidgeCount;
+    // Minimum ridge count satisfying the requested extent, rounded up to the nearest odd
+    // number (so ridge peak is at palmar center)
+    const ridgeCount = oddCountCovering(requestedArcLength, wavelength);
 
     // Actual arc length with integer periods
     const actualArcLength = ridgeCount * wavelength;
@@ -540,13 +760,14 @@ function generateFingerprintBoundariesPair(centerX, centerY, outerWidth, outerHe
     // angle/arc-length relation)
     const actualAngularExtent = palmarEnd - palmarStart;
 
-    // If ridgeHeight is effectively 0, return standard ellipse boundaries.
+    // If ridgeHeight is effectively 0, return a plain outer ellipse and its smooth normal offset.
     // Full layout metadata (palmarStart, palmarEnd) is included so the exporter
     // can use the same segmented-boundary topology regardless of ridge amplitude.
     if (ridgeHeight <= EPS) {
         return {
             outerBoundary: createEllipseBoundary('finger-outer', 'outer-boundary', centerX, centerY, outerWidth, outerHeight),
-            innerBoundary: createEllipseBoundary('stratum-corneum-inner', 'stratum-corneum-inner', centerX, centerY,
+            innerBoundary: createOffsetBoundary('stratum-corneum-inner', 'stratum-corneum-inner', centerX, centerY,
+                rx_outer, ry_outer, stratumCorneumThickness,
                 outerWidth - 2 * stratumCorneumThickness, outerHeight - 2 * stratumCorneumThickness),
             metadata: {
                 requestedAngularExtent: angularExtent,
@@ -660,7 +881,7 @@ function generateFingerprintBoundariesPair(centerX, centerY, outerWidth, outerHe
  *
  * Unlike generateFingerprintBoundariesPair() (which uses an always-non-negative waveform),
  * the dermal papillae here use a signed sinusoidal displacement around the base epidermis-inner
- * ellipse, driven by its own independent angular extent / wavelength / height parameters
+ * curve B(θ) = E(θ) − T·n̂(θ) (normal offset of the outer ellipse), driven by its own independent angular extent / wavelength / height parameters
  * (NOT the fingerprint parameters):
  * - epidermisDermisHeight (h_ed) is the peak-to-peak height: -h_ed/2 <= d(s) <= h_ed/2
  * - d(s) = h_ed / 2 * cos(2π s_relative / λ_ed), where s_relative is the signed arc length
@@ -668,30 +889,33 @@ function generateFingerprintBoundariesPair(centerX, centerY, outerWidth, outerHe
  * - At palmar center (s_relative = 0): d = +h_ed/2 (positive peak, displaced along outward
  *   normal, i.e. dermis protrudes toward the epidermis side)
  * - At the two ends of the applied region: d = 0 (zero-crossing connection to the
- *   base ellipse)
+ *   base curve)
  * - The applied region is built from an odd number of half-waves (each of length λ_ed/2) so
  *   that the center is always a positive peak and both ends are always zero-crossings.
  * - The requested angular extent is expanded as needed (in half-wave steps) so that the
  *   actual applied arc length ends exactly on a zero-crossing.
  *
- * When papillaHeight (h_ed) <= EPS, returns a plain ellipse boundary (no points, no BSpline).
+ * When papillaHeight (h_ed) <= EPS, returns the smooth base curve.
  *
  * @param {number} centerX - Center X coordinate
  * @param {number} centerY - Center Y coordinate
- * @param {number} width - Epidermis-inner ellipse width (base, undisplaced)
- * @param {number} height - Epidermis-inner ellipse height (base, undisplaced)
+ * @param {number} outerWidth - Finger outer ellipse width
+ * @param {number} outerHeight - Finger outer ellipse height
+ * @param {number} cumulativeThickness - Depth T of the base curve below the outer ellipse (t_sc + t_e)
  * @param {number} angularExtent - Minimum dermal papillae angular extent (α_ed, requested)
  * @param {number} wavelength - Dermal papillae wavelength (λ_ed)
  * @param {number} papillaHeight - Dermal papillae peak-to-peak height (h_ed)
  * @returns {Object} Object with boundary and metadata
  */
-function generateEpidermisDermisBoundary(centerX, centerY, width, height, angularExtent, wavelength, papillaHeight) {
-    const rx = width / 2;
-    const ry = height / 2;
+function generateEpidermisDermisBoundary(centerX, centerY, outerWidth, outerHeight, cumulativeThickness, angularExtent, wavelength, papillaHeight) {
+    const rx = outerWidth / 2;
+    const ry = outerHeight / 2;
+    const nominalWidth = outerWidth - 2 * cumulativeThickness;
+    const nominalHeight = outerHeight - 2 * cumulativeThickness;
 
-    // Build a cumulative arc-length table for the base epidermis-inner ellipse via numerical
-    // integration of ds/dθ = sqrt(rx²sin²θ + ry²cos²θ) (trapezoidal rule, 0.1° steps).
-    const arcTable = buildEllipseArcLengthTable(rx, ry);
+    // Build a cumulative arc-length table for the base epidermis-inner curve (normal offset of
+    // the outer ellipse) via numerical integration (trapezoidal rule, 0.1° steps).
+    const arcTable = buildOffsetEllipseArcLengthTable(rx, ry, cumulativeThickness);
     const circumference = arcTable.circumference;
 
     // Palmar region is centered at 270° (bottom of ellipse, -Y direction)
@@ -707,12 +931,10 @@ function generateEpidermisDermisBoundary(centerX, centerY, width, height, angula
     // Find the minimum number of half-waves (each of length wavelength/2) whose total
     // length reaches at least the requested arc length.
     const halfWavelength = wavelength / 2;
-    const minHalfWaveCount = Math.ceil(requestedArcLength / halfWavelength);
-
     // Force an odd half-wave count: this guarantees a positive peak at the palmar center
     // (phase = 0) and a zero-crossing at both ends of the applied region (phase = ±nπ/2 with
-    // n odd), so the waveform has a zero-crossing connection to the base ellipse.
-    const halfWaveCount = (minHalfWaveCount % 2 === 0) ? minHalfWaveCount + 1 : Math.max(1, minHalfWaveCount);
+    // n odd), so the waveform has a zero-crossing connection to the base curve.
+    const halfWaveCount = oddCountCovering(requestedArcLength, halfWavelength);
 
     // Actual arc length spanned by the applied region (may be slightly larger than requested
     // so that it ends exactly on a zero-crossing)
@@ -745,13 +967,14 @@ function generateEpidermisDermisBoundary(centerX, centerY, width, height, angula
     // angle/arc-length relation)
     const actualAngularExtent = palmarEnd - palmarStart;
 
-    // If papillaHeight is effectively 0, return a standard ellipse boundary.
+    // If papillaHeight is effectively 0, return the smooth base curve.
     // Full layout metadata (palmarStart, palmarEnd) is included so the exporter
     // can use the same segmented-boundary topology regardless of papilla amplitude.
 
     if (papillaHeight <= EPS) {
         return {
-            boundary: createEllipseBoundary('epidermis-inner', 'epidermis-inner', centerX, centerY, width, height),
+            boundary: createOffsetBoundary('epidermis-inner', 'epidermis-inner', centerX, centerY,
+                rx, ry, cumulativeThickness, nominalWidth, nominalHeight),
             metadata: {
                 requestedAngularExtent: angularExtent,
                 actualAngularExtent: actualAngularExtent,
@@ -768,15 +991,13 @@ function generateEpidermisDermisBoundary(centerX, centerY, width, height, angula
     const estimatedWavelengthCount = circumference / wavelength;
     const totalPoints = Math.max(100, Math.ceil(estimatedWavelengthCount * pointsPerWavelength));
 
+    // Base curve points B(θ) = E(θ) − T·n̂(θ)
+    const basePoints = sampleNormalOffsetPoints(centerX, centerY, rx, ry, cumulativeThickness, totalPoints);
     const points = [];
 
     for (let i = 0; i < totalPoints; i++) {
         const theta = (i / totalPoints) * 360; // degrees
         const thetaRad = theta * Math.PI / 180;
-
-        // Base ellipse point
-        const x0 = rx * Math.cos(thetaRad);
-        const y0 = ry * Math.sin(thetaRad);
 
         // Arc length up to this point, read from the numerically-integrated cumulative
         // arc-length table (not a uniform-parameter approximation)
@@ -790,7 +1011,7 @@ function generateEpidermisDermisBoundary(centerX, centerY, width, height, angula
             s_relative += circumference;
         }
 
-        // Outward normal vector for ellipse (rx*cos(θ), ry*sin(θ))
+        // Outward unit normal of the outer ellipse at θ (also normal to the offset curve)
         const nx = Math.cos(thetaRad) / rx;
         const ny = Math.sin(thetaRad) / ry;
         const nMag = Math.sqrt(nx * nx + ny * ny);
@@ -802,7 +1023,7 @@ function generateEpidermisDermisBoundary(centerX, centerY, width, height, angula
         // per requirement 9. The applied region spans [-actualArcLength/2, +actualArcLength/2].
         const inPapillaRegion = (s_relative >= -halfActualArcLength && s_relative <= halfActualArcLength);
 
-        // Displacement: signed sine wave around the base ellipse.
+        // Displacement: signed sine wave around the base curve.
         // d(s) = h_ed / 2 * cos(2π s_relative / λ_ed)
         // At s_relative = 0 (palmar center): d = +h_ed/2 (positive peak)
         // At s_relative = ±halfActualArcLength (region ends): d = 0 (zero-crossing, since
@@ -820,11 +1041,10 @@ function generateEpidermisDermisBoundary(centerX, centerY, width, height, angula
             }
         }
 
-
-        const x = x0 + displacement * nxNorm;
-        const y = y0 + displacement * nyNorm;
-
-        points.push({ x: centerX + x, y: centerY + y });
+        points.push({
+            x: basePoints[i].x + displacement * nxNorm,
+            y: basePoints[i].y + displacement * nyNorm
+        });
     }
 
     return {
@@ -833,8 +1053,8 @@ function generateEpidermisDermisBoundary(centerX, centerY, width, height, angula
             type: 'parametric-curve',
             tissueType: 'epidermis-inner',
             center: [centerX, centerY],
-            width: width,
-            height: height,
+            width: nominalWidth,
+            height: nominalHeight,
             points: points
         },
         metadata: {
@@ -850,7 +1070,7 @@ function generateEpidermisDermisBoundary(centerX, centerY, width, height, angula
 
 /**
  * Generate complete geometric model from parameters
- * Uses simplified ellipse scaling: inner ellipse dimensions are reduced by 2 × thickness
+ * All tissue layer boundaries are true normal offsets of the finger outer ellipse
  * @param {Object} params - Parameter object
  * @returns {Object} Geometric model with boundaries and regions
  */
@@ -879,25 +1099,27 @@ export function generateGeometry(params) {
     // 3. Epidermis inner boundary (cumulative thickness from outer radius), with optional
     // dermal papillae (epidermis-dermis interface ridges), driven by independent angular
     // extent / wavelength / height parameters (not the fingerprint parameters above).
-    const epidermisInnerRx = outerRx - params.stratumCorneumThickness - params.epidermisThickness;
-    const epidermisInnerRy = outerRy - params.stratumCorneumThickness - params.epidermisThickness;
     const epidermisDermisResult = generateEpidermisDermisBoundary(
         0, 0,
-        epidermisInnerRx * 2,
-        epidermisInnerRy * 2,
+        params.fingerWidth,
+        params.fingerHeight,
+        params.stratumCorneumThickness + params.epidermisThickness,
         params.epidermisDermisAngularExtent,
         params.epidermisDermisWavelength,
         params.epidermisDermisHeight
     );
     boundaries.push(epidermisDermisResult.boundary);
 
-    // 4. Dermis inner boundary (cumulative thickness from outer radius)
+    // 4. Dermis inner boundary (normal offset by the cumulative thickness; dermisInnerRx/Ry are
+    // its nominal semi-axes)
     const dermisInnerRx = outerRx - params.stratumCorneumThickness - params.epidermisThickness - params.dermisThickness;
     const dermisInnerRy = outerRy - params.stratumCorneumThickness - params.epidermisThickness - params.dermisThickness;
-    const dermisInner = createEllipseBoundary(
+    const dermisInner = createOffsetBoundary(
         'dermis-inner',
         'dermis-inner',
         0, 0,
+        outerRx, outerRy,
+        params.stratumCorneumThickness + params.epidermisThickness + params.dermisThickness,
         dermisInnerRx * 2,
         dermisInnerRy * 2
     );

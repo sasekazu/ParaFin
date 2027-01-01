@@ -12,8 +12,16 @@ const Exporter = (function() {
 
     const APP_VERSION = '0.1.0';
 
-    // Stratum corneum thickness at or below this is treated as zero (no SC surface exported)
-    const STRATUM_CORNEUM_EPS = 1e-10;
+    // Stratum corneum / dermis thickness at or below this is treated as zero (surface not exported).
+    // Coordinates are written with 6 decimals, so thinner layers would collapse to coincident points.
+    const LAYER_EPS = 1e-5;
+
+    // A nail narrower than this (degrees) is treated as no nail
+    const MIN_NAIL_EXTENT = 1e-3;
+
+    // Gmsh/OpenCASCADE cannot build an ellipse arc starting on the major axis when it is only a few
+    // hundredths of a degree long, so arcs up to this length (degrees) are merged into their neighbor.
+    const ANGLE_EPS = 0.04;
 
     /**
      * Generate Gmsh mesh-size control GEO lines.
@@ -139,7 +147,7 @@ const Exporter = (function() {
             geo.push(`//   Actual angular extent: ${fpMeta.actualAngularExtent?.toFixed(2) || 0}°`);
             geo.push(`//   Ridge count: ${fpMeta.ridgeCount || 0} (odd number, peak at palmar center)`);
             geo.push('//   Displacement function: d(s) = h_r/2 * (1 + cos(2πs/λ_r))');
-            geo.push('//   Note: Parametric curves (BSplines) used for finger outer and stratum corneum inner boundaries');
+            geo.push('//   Note: Parametric curves used for finger outer (BSpline) and stratum corneum inner (Spline) boundaries');
             geo.push('//');
         }
         if (params.epidermisDermisHeight > 0) {
@@ -154,7 +162,7 @@ const Exporter = (function() {
             geo.push('//   Displacement function: d(s) = h_ed/2 * cos(2πs_rel/λ_ed)  (h_ed = peak-to-peak height)');
             geo.push('//   Region ends are zero-crossings (smooth connection to base ellipse)');
 
-            geo.push('//   Note: Parametric curve (BSpline) used for epidermis-inner boundary only');
+            geo.push('//   Note: Parametric curve (Spline) used for epidermis-inner boundary');
             geo.push('//');
         }
 
@@ -167,8 +175,8 @@ const Exporter = (function() {
         const fpMeta = geometry.fingerprintMetadata || {};
         if (hasFingerprintRidges) {
             geo.push('// WARNING: Fingerprint mode is active.');
-            geo.push('// The finger-outer and stratum-corneum-inner boundaries are exported as hybrid Ellipse+BSpline arcs.');
-            geo.push('// BSpline is used only for the fingerprint region; all other arcs are Ellipse.');
+            geo.push('// The finger-outer boundary is exported as hybrid Ellipse+BSpline arcs (BSpline in the fingerprint region only).');
+            geo.push('// The inner tissue boundaries are normal offsets of the finger outline, exported as Splines.');
             geo.push('');
         }
 
@@ -180,6 +188,48 @@ const Exporter = (function() {
         const nailBoundary = geometry.boundaries.find(b => b.id === 'nail');
         const nailStartAngle = nailBoundary.startAngle;
         const nailEndAngle = nailBoundary.endAngle;
+        // No nail: its split points merge into the 90° point and all layers become closed rings.
+        // 180° nail: its split points merge into the 0° / 180° points.
+        const hasNail = nailEndAngle - nailStartAngle > MIN_NAIL_EXTENT;
+        const nailSpansHalf = nailEndAngle - nailStartAngle >= 180 - ANGLE_EPS;
+
+        // Helper: emit a Curve Loop from [curveId, comment, reversed] entries, skipping omitted (null) curves
+        function pushCurveLoop(loopId, entries) {
+            const used = entries.filter(([id]) => id !== null);
+            geo.push(`Curve Loop(${loopId}) = {`);
+            used.forEach(([id, comment, reversed], i) => {
+                geo.push(`  ${reversed ? '-' : ''}${id}${i < used.length - 1 ? ',' : ''}${comment ? '  // ' + comment : ''}`);
+            });
+            geo.push('};');
+        }
+
+        // Helper: ring between two segmented boundaries, excluding the nail when there is one.
+        // Returns the loop list for Plane Surface().
+        // With a nail (CCW from 0°): outer → nail-start connector → inner reversed → nail-end connector → outer.
+        function pushRingLoops(outer, inner, connectRight, connectLeft, outerLabel, innerLabel) {
+            const loopId = curveLoopId++;
+            if (!hasNail) {
+                const innerLoopId = curveLoopId++;
+                geo.push(`Curve Loop(${loopId}) = {${outer.allCurves.join(', ')}};  // ${outerLabel}`);
+                geo.push(`Curve Loop(${innerLoopId}) = {${inner.allCurves.join(', ')}};  // ${innerLabel}`);
+                return `${loopId}, ${innerLoopId}`;
+            }
+            pushCurveLoop(loopId, [
+                [outer.nailStartCurve, `0° → nail-start (${outerLabel})`],
+                [connectRight, `nail-start: ${outerLabel} → ${innerLabel}`],
+                [inner.nailStartCurve, `nail-start → 0° (${innerLabel}, reversed)`, true],
+                [inner.palmarRecedeCurve, `0° → palmar-end (${innerLabel}, reversed)`, true],
+                ...[...inner.palmarCoreCurves].reverse().map(cid => [cid, '', true]),
+                [inner.palmarApproachCurve, `palmar-start → 180° (${innerLabel}, reversed)`, true],
+                [inner.nailEndCurve, `180° → nail-end (${innerLabel}, reversed)`, true],
+                [connectLeft, `nail-end: ${innerLabel} → ${outerLabel} (reversed)`, true],
+                [outer.nailEndCurve, `nail-end → 180° (${outerLabel})`],
+                [outer.palmarApproachCurve, `180° → palmar-start (${outerLabel})`],
+                ...outer.palmarCoreCurves.map(cid => [cid, '']),
+                [outer.palmarRecedeCurve, `palmar-end → 0° (${outerLabel})`]
+            ]);
+            return `${loopId}`;
+        }
 
         // Helper: Create segmented boundary with named arc segments (5 or 7 segments).
         // Applies to both ellipse (ridgeHeight=0) and parametric-curve (ridgeHeight>0) boundaries.
@@ -209,8 +259,18 @@ const Exporter = (function() {
             const ry = boundary.height / 2;
             const isParametric = boundary.type === 'parametric-curve';
 
-            const palmarStart = fpMeta.palmarStart;
-            const palmarEnd   = fpMeta.palmarEnd;
+            let palmarStart = fpMeta.palmarStart;
+            let palmarEnd   = fpMeta.palmarEnd;
+            // On a smooth ellipse the palmar split points carry no shape information, so fall back
+            // to a safe position when the (unused) ridge layout leaves the 180°..360° range.
+            if (!isParametric && (palmarStart <= 180 + ANGLE_EPS || palmarEnd >= 360 - ANGLE_EPS)) {
+                palmarStart = 225;
+                palmarEnd = 315;
+            }
+            // Rounding up to an odd ridge count can push the palmar region past 180° / 360°. The arcs
+            // to those points are then omitted and the nail-side arcs connect to the palmar ends directly.
+            const passes180 = palmarStart <= 180 + ANGLE_EPS;
+            const passes360 = palmarEnd >= 360 - ANGLE_EPS;
 
             const startRad = nailStartAngle * Math.PI / 180;
             const endRad   = nailEndAngle   * Math.PI / 180;
@@ -235,16 +295,19 @@ const Exporter = (function() {
 
             // 90° top point (only when nail arcs are included)
             let p90 = null;
-            if (!skipNailRegion) {
+            if (!skipNailRegion || !hasNail) {
                 p90 = pointId++;
                 geo.push(`Point(${p90}) = {${fmt(cx)}, ${fmt(cy + ry)}, 0};  // 90° (top)`);
             }
 
             // Nail split points
-            const pNailStart = pointId++;
-            const pNailEnd   = pointId++;
-            geo.push(`Point(${pNailStart}) = {${fmt(cx + rx * Math.cos(startRad))}, ${fmt(cy + ry * Math.sin(startRad))}, 0};  // nail-start (${nailStartAngle}°)`);
-            geo.push(`Point(${pNailEnd})   = {${fmt(cx + rx * Math.cos(endRad))},   ${fmt(cy + ry * Math.sin(endRad))},   0};  // nail-end (${nailEndAngle}°)`);
+            const splitAtNail = hasNail && !nailSpansHalf;
+            const pNailStart = splitAtNail ? pointId++ : (hasNail ? p0deg : p90);
+            const pNailEnd   = splitAtNail ? pointId++ : (hasNail ? p180 : p90);
+            if (splitAtNail) {
+                geo.push(`Point(${pNailStart}) = {${fmt(cx + rx * Math.cos(startRad))}, ${fmt(cy + ry * Math.sin(startRad))}, 0};  // nail-start (${nailStartAngle}°)`);
+                geo.push(`Point(${pNailEnd})   = {${fmt(cx + rx * Math.cos(endRad))},   ${fmt(cy + ry * Math.sin(endRad))},   0};  // nail-end (${nailEndAngle}°)`);
+            }
 
             // Palmar region split points (exact ellipse; BSpline displacement = 0 at these boundaries)
             const pPalmarStart = pointId++;
@@ -261,12 +324,12 @@ const Exporter = (function() {
             if (isParametric) {
                 const totalPts   = boundary.points.length;
                 const fpStartIdx = Math.round(palmarStart / 360 * totalPts);
-                const fpEndIdx   = Math.round(palmarEnd   / 360 * totalPts) % totalPts;
+                const fpEndIdx   = Math.round(palmarEnd   / 360 * totalPts);  // may exceed totalPts
 
                 bsplinePtIds = [pPalmarStart];
                 for (let i = fpStartIdx + 1; i < fpEndIdx; i++) {
                     const pid = pointId++;
-                    const pt  = boundary.points[i];
+                    const pt  = boundary.points[i % totalPts];
                     geo.push(`Point(${pid}) = {${fmt(pt.x)}, ${fmt(pt.y)}, 0};  // palmar pt ${i}`);
                     bsplinePtIds.push(pid);
                 }
@@ -277,14 +340,17 @@ const Exporter = (function() {
             // --- Ellipse arcs ---
 
             // Segment: 0° → nail-start
-            const nailStartCurve = curveId++;
-            geo.push(`// Segment: 0° → nail-start (Ellipse)`);
-            geo.push(`Ellipse(${nailStartCurve}) = {${p0deg}, ${pc}, ${p0deg}, ${pNailStart}};  // 0° → ${nailStartAngle}°`);
+            let nailStartCurve = null;
+            if (!nailSpansHalf) {
+                nailStartCurve = curveId++;
+                geo.push(`// Segment: 0° → nail-start (Ellipse)`);
+                geo.push(`Ellipse(${nailStartCurve}) = {${passes360 ? pPalmarEnd : p0deg}, ${pc}, ${p0deg}, ${pNailStart}};  // ${passes360 ? 'palmar-end' : '0°'} → ${nailStartAngle}°`);
+            }
 
             // Segments within nail region (omitted for stratum-corneum-inner)
             let nailCurve1 = null;
             let nailCurve2 = null;
-            if (!skipNailRegion) {
+            if (!skipNailRegion && hasNail) {
                 nailCurve1 = curveId++;
                 geo.push(`// Segment: nail-start → 90° (Ellipse)`);
                 geo.push(`Ellipse(${nailCurve1}) = {${pNailStart}, ${pc}, ${p0deg}, ${p90}};  // ${nailStartAngle}° → 90°`);
@@ -294,14 +360,20 @@ const Exporter = (function() {
             }
 
             // Segment: nail-end → 180°
-            const nailEndCurve = curveId++;
-            geo.push(`// Segment: nail-end → 180° (Ellipse)`);
-            geo.push(`Ellipse(${nailEndCurve}) = {${pNailEnd}, ${pc}, ${p0deg}, ${p180}};  // ${nailEndAngle}° → 180°`);
+            let nailEndCurve = null;
+            if (!nailSpansHalf) {
+                nailEndCurve = curveId++;
+                geo.push(`// Segment: nail-end → 180° (Ellipse)`);
+                geo.push(`Ellipse(${nailEndCurve}) = {${pNailEnd}, ${pc}, ${p0deg}, ${passes180 ? pPalmarStart : p180}};  // ${nailEndAngle}° → ${passes180 ? 'palmar-start' : '180°'}`);
+            }
 
             // Segment: 180° → palmar-start
-            const palmarApproachCurve = curveId++;
-            geo.push(`// Segment: 180° → palmar-start (Ellipse)`);
-            geo.push(`Ellipse(${palmarApproachCurve}) = {${p180}, ${pc}, ${p0deg}, ${pPalmarStart}};  // 180° → ${palmarStart.toFixed(2)}°`);
+            let palmarApproachCurve = null;
+            if (!passes180) {
+                palmarApproachCurve = curveId++;
+                geo.push(`// Segment: 180° → palmar-start (Ellipse)`);
+                geo.push(`Ellipse(${palmarApproachCurve}) = {${p180}, ${pc}, ${p0deg}, ${pPalmarStart}};  // 180° → ${palmarStart.toFixed(2)}°`);
+            }
 
             // Segment(s): palmar-start → palmar-end
             // For BSpline: single arc covering the full palmar range
@@ -310,8 +382,8 @@ const Exporter = (function() {
             let palmarCoreCurves;
             if (isParametric) {
                 const c = curveId++;
-                geo.push(`// Segment: palmar-start → palmar-end (BSpline, ${bsplinePtIds.length} pts)`);
-                geo.push(`BSpline(${c}) = {${bsplinePtIds.join(', ')}};`);
+                geo.push(`// Segment: palmar-start → palmar-end (Spline, ${bsplinePtIds.length} pts)`);
+                geo.push(`Spline(${c}) = {${bsplinePtIds.join(', ')}};`);
                 palmarCoreCurves = [c];
             } else {
                 const p270 = pointId++;
@@ -326,16 +398,19 @@ const Exporter = (function() {
             }
 
             // Segment: palmar-end → 0°
-            const palmarRecedeCurve = curveId++;
-            geo.push(`// Segment: palmar-end → 0° (Ellipse)`);
-            geo.push(`Ellipse(${palmarRecedeCurve}) = {${pPalmarEnd}, ${pc}, ${p0deg}, ${p0deg}};  // ${palmarEnd.toFixed(2)}° → 360°`);
+            let palmarRecedeCurve = null;
+            if (!passes360) {
+                palmarRecedeCurve = curveId++;
+                geo.push(`// Segment: palmar-end → 0° (Ellipse)`);
+                geo.push(`Ellipse(${palmarRecedeCurve}) = {${pPalmarEnd}, ${pc}, ${p0deg}, ${p0deg}};  // ${palmarEnd.toFixed(2)}° → 360°`);
+            }
 
             geo.push('');
 
             // Collect all curves in CCW traversal order starting from 0°
-            const allCurves = skipNailRegion
-                ? [nailStartCurve, nailEndCurve, palmarApproachCurve, ...palmarCoreCurves, palmarRecedeCurve]
-                : [nailStartCurve, nailCurve1, nailCurve2, nailEndCurve, palmarApproachCurve, ...palmarCoreCurves, palmarRecedeCurve];
+            // (omitted segments are null)
+            const allCurves = [nailStartCurve, nailCurve1, nailCurve2, nailEndCurve,
+                palmarApproachCurve, ...palmarCoreCurves, palmarRecedeCurve].filter(c => c !== null);
 
             // refineCurves: non-empty only for the BSpline boundary (used for mesh size control)
             const refineCurves = isParametric ? palmarCoreCurves : [];
@@ -405,6 +480,143 @@ const Exporter = (function() {
             return [c1, c2, c3, c4];
         }
 
+        // Helper: emitter for curves running through the samples of an offset boundary
+        // (boundary.points uniform in θ: index i ↔ θ = i/N · 360°).
+        // Each sample gets at most one Point, so segments meeting at the same sample share it.
+        // Indices may exceed N (angles beyond 360°).
+        function createSampleEmitter(boundary) {
+            const pts = boundary.points;
+            const N = pts.length;
+            const ids = new Map();
+
+            function pointAt(index, label) {
+                const i = ((index % N) + N) % N;
+                if (!ids.has(i)) {
+                    ids.set(i, pointId++);
+                    geo.push(`Point(${ids.get(i)}) = {${fmt(pts[i].x)}, ${fmt(pts[i].y)}, 0};${label ? '  // ' + label : ''}`);
+                }
+                return ids.get(i);
+            }
+
+            // Curve through samples from..to (CCW). Returns null when both ends are the same sample
+            // (zero-length segment, omitted) and uses a Line when there is no sample in between.
+            function curveThrough(from, to, label) {
+                if (to <= from) return null;
+                const curvePts = [];
+                for (let i = from; i <= to; i++) curvePts.push(pointAt(i));
+                const type = curvePts.length > 2 ? 'Spline' : 'Line';
+                const c = curveId++;
+                geo.push(`// Segment: ${label} (${type}, ${curvePts.length} pts)`);
+                geo.push(`${type}(${c}) = {${curvePts.join(', ')}};`);
+                return c;
+            }
+
+            return { N, pointAt, curveThrough };
+        }
+
+        // Helper: segmented boundary for normal-offset curves. Same segments and return value as
+        // createSegmentedBoundary(), but every segment is a Spline through the boundary samples, and
+        // the named points are the samples nearest to the named angles.
+        // refinePalmar: the palmar segment carries ridges / papillae and gets local mesh refinement.
+        function createOffsetSegmentedBoundary(boundary, fpMeta, skipNailRegion, comment, refinePalmar) {
+            let palmarStart = fpMeta.palmarStart;
+            let palmarEnd   = fpMeta.palmarEnd;
+            // Same fallback as createSegmentedBoundary(): split points of a smooth curve are arbitrary
+            if (!refinePalmar && (palmarStart <= 180 + ANGLE_EPS || palmarEnd >= 360 - ANGLE_EPS)) {
+                palmarStart = 225;
+                palmarEnd = 315;
+            }
+
+            geo.push(`// ${comment}`);
+            const { N, pointAt, curveThrough } = createSampleEmitter(boundary);
+
+            // Unwrapped sample indices of the named angles (iPalmarEnd may exceed N)
+            const idxOf = (deg) => Math.round(deg / 360 * N);
+            const i90  = idxOf(90);
+            const i180 = idxOf(180);
+            let iNailStart = idxOf(nailStartAngle);
+            let iNailEnd   = idxOf(nailEndAngle);
+            if (hasNail) {
+                // Keep both nail arcs even when the nail is narrower than the sample spacing
+                iNailStart = Math.min(iNailStart, i90 - 1);
+                iNailEnd   = Math.max(iNailEnd, i90 + 1);
+            }
+            // The palmar region may pass 180° / 360° (see createSegmentedBoundary()) but not the nail
+            const iPalmarStart = Math.max(idxOf(palmarStart), iNailEnd);
+            const iPalmarEnd   = Math.min(idxOf(palmarEnd), N + iNailStart);
+            const passes180 = iPalmarStart < i180;
+            const passes360 = iPalmarEnd > N;
+
+            // --- Named points ---
+            const p0deg = pointAt(0, '0° (right)');
+            const p180  = pointAt(i180, '180° (left)');
+            const pc = pointId++;
+            geo.push(`Point(${pc}) = {${fmt(boundary.center[0])}, ${fmt(boundary.center[1])}, 0};  // center`);
+            const p90 = (!skipNailRegion || !hasNail) ? pointAt(i90, '90° (top)') : null;
+            const pNailStart   = pointAt(iNailStart, `nail-start (${nailStartAngle}°)`);
+            const pNailEnd     = pointAt(iNailEnd, `nail-end (${nailEndAngle}°)`);
+            const pPalmarStart = pointAt(iPalmarStart, `palmar-start (${palmarStart.toFixed(2)}°)`);
+            const pPalmarEnd   = pointAt(iPalmarEnd, `palmar-end (${palmarEnd.toFixed(2)}°)`);
+
+            // --- Segments in CCW order (omitted segments are null) ---
+            const withNailArcs = !skipNailRegion && hasNail;
+            const nailStartCurve = curveThrough(passes360 ? iPalmarEnd - N : 0, iNailStart,
+                `${passes360 ? 'palmar-end' : '0°'} → nail-start`);
+            const nailCurve1 = withNailArcs ? curveThrough(iNailStart, i90, 'nail-start → 90°') : null;
+            const nailCurve2 = withNailArcs ? curveThrough(i90, iNailEnd, '90° → nail-end') : null;
+            const nailEndCurve = curveThrough(iNailEnd, passes180 ? iPalmarStart : i180,
+                `nail-end → ${passes180 ? 'palmar-start' : '180°'}`);
+            const palmarApproachCurve = passes180 ? null : curveThrough(i180, iPalmarStart, '180° → palmar-start');
+            // Single curve: unlike an Ellipse arc, a Spline may contain 270° as an interior point
+            const palmarCoreCurves = [curveThrough(iPalmarStart, iPalmarEnd, 'palmar-start → palmar-end')].filter(c => c !== null);
+            const palmarRecedeCurve = passes360 ? null : curveThrough(iPalmarEnd, N, 'palmar-end → 0°');
+            geo.push('');
+
+            const allCurves = [nailStartCurve, nailCurve1, nailCurve2, nailEndCurve,
+                palmarApproachCurve, ...palmarCoreCurves, palmarRecedeCurve].filter(c => c !== null);
+            const refineCurves = refinePalmar ? palmarCoreCurves : [];
+
+            boundaryToCurves[boundary.id] = allCurves;
+            boundaryToPoints[boundary.id] = { pNailStart, pNailEnd, pPalmarStart, pPalmarEnd, p0deg, p90, p180, pc };
+
+            return {
+                allCurves,
+                nailStartCurve,
+                nailCurve1,
+                nailCurve2,
+                nailEndCurve,
+                palmarApproachCurve,
+                palmarCoreCurves,
+                palmarRecedeCurve,
+                refineCurves,
+                pNailStart,
+                pNailEnd,
+                pPalmarStart,
+                pPalmarEnd,
+                p0deg,
+                p90,
+                p180,
+                pc
+            };
+        }
+
+        // Helper: closed normal-offset boundary as 4 Splines split at 0/90/180/270°
+        function createOffsetLoopBoundary(boundary, comment) {
+            geo.push(`// ${comment}`);
+            const { N, pointAt, curveThrough } = createSampleEmitter(boundary);
+            const splits = [0, 90, 180, 270, 360].map(deg => Math.round(deg / 360 * N));
+            const [p1, p2, p3, p4] = splits.slice(0, 4).map((i, k) => pointAt(i, `${k * 90}°`));
+            const pc = pointId++;
+            geo.push(`Point(${pc}) = {${fmt(boundary.center[0])}, ${fmt(boundary.center[1])}, 0};  // center`);
+            const curves = [0, 1, 2, 3].map(k => curveThrough(splits[k], splits[k + 1], `${k * 90}° → ${(k + 1) * 90}°`));
+            geo.push('');
+
+            boundaryToCurves[boundary.id] = curves;
+            boundaryToPoints[boundary.id] = { p1, p2, p3, p4, pc };
+
+            return curves;
+        }
+
         // Create segmented boundaries (topology is identical regardless of ridgeHeight;
         // only palmarCoreCurve differs: BSpline when parametric-curve, Ellipse otherwise)
         const fingerOuterBoundary = geometry.boundaries.find(b => b.id === 'finger-outer');
@@ -416,13 +628,13 @@ const Exporter = (function() {
         // degenerate (zero-area) surface that OpenCASCADE rejects. In that case the stratum
         // corneum boundary/surface is omitted entirely and the epidermis and nail are bounded
         // directly by the finger-outer boundary.
-        const hasStratumCorneum = params.stratumCorneumThickness > STRATUM_CORNEUM_EPS;
+        const hasStratumCorneum = params.stratumCorneumThickness > LAYER_EPS;
 
         let sc = null;
         if (hasStratumCorneum) {
             const scInnerBoundary = geometry.boundaries.find(b => b.id === 'stratum-corneum-inner');
-            sc = createSegmentedBoundary(
-                scInnerBoundary, fpMeta, true, 'Stratum corneum inner boundary');
+            sc = createOffsetSegmentedBoundary(
+                scInnerBoundary, fpMeta, true, 'Stratum corneum inner boundary', params.fingerprintRidgeHeight > 0);
         } else {
             geo.push('// Stratum corneum thickness is 0: stratum corneum boundary and surface are omitted.');
             geo.push('// Epidermis and nail are bounded directly by the finger outer boundary.');
@@ -435,19 +647,20 @@ const Exporter = (function() {
 
         // Epidermis-inner boundary uses its own independent metadata (epidermisDermisMetadata),
         // since dermal papillae angular extent/wavelength/height are independent of fingerprint
-        // parameters. createSegmentedBoundary() is reused unchanged; it only branches on
-        // boundary.type ('parametric-curve' vs 'ellipse'), which is already set correctly by
-        // Geometry.generateEpidermisDermisBoundary() based on h_ed.
+        // parameters.
         const edMeta = geometry.epidermisDermisMetadata || {};
-        const ep = createSegmentedBoundary(
+        const ep = createOffsetSegmentedBoundary(
             geometry.boundaries.find(b => b.id === 'epidermis-inner'),
-            edMeta, false, 'Epidermis inner boundary');
+            edMeta, false, 'Epidermis inner boundary', params.epidermisDermisHeight > 0);
 
 
-        const dermisInnerCurves = createEllipseBoundary(
+        // Zero-thickness dermis: dermis-inner coincides with epidermis-inner, so the dermis is
+        // omitted and the subcutaneous tissue is bounded directly by epidermis-inner.
+        const hasDermis = params.dermisThickness > LAYER_EPS;
+        const dermisInnerCurves = hasDermis ? createOffsetLoopBoundary(
             geometry.boundaries.find(b => b.id === 'dermis-inner'),
             'Dermis inner boundary'
-        );
+        ) : ep.allCurves;
 
         const boneCurves = createEllipseBoundary(
             geometry.boundaries.find(b => b.id === 'bone'),
@@ -459,11 +672,14 @@ const Exporter = (function() {
         // Without one (t_sc = 0): a single finger-outer → epidermis-inner line per side (Lower only;
         // Upper is null).
         geo.push('// Connecting lines at nail edges');
-        const cConnectRightUpper = hasStratumCorneum ? curveId++ : null;
-        const cConnectRightLower = curveId++;
-        const cConnectLeftUpper  = hasStratumCorneum ? curveId++ : null;
-        const cConnectLeftLower  = curveId++;
-        if (hasStratumCorneum) {
+        // Without a nail there is nothing to connect: every layer is a closed ring.
+        const cConnectRightUpper = hasNail && hasStratumCorneum ? curveId++ : null;
+        const cConnectRightLower = hasNail ? curveId++ : null;
+        const cConnectLeftUpper  = hasNail && hasStratumCorneum ? curveId++ : null;
+        const cConnectLeftLower  = hasNail ? curveId++ : null;
+        if (!hasNail) {
+            geo.push('// (none: nail angular extent is 0)');
+        } else if (hasStratumCorneum) {
             geo.push(`Line(${cConnectRightUpper}) = {${fo.pNailStart}, ${sc.pNailStart}};  // nail-start: finger-outer → sc-inner`);
             geo.push(`Line(${cConnectRightLower}) = {${sc.pNailStart}, ${ep.pNailStart}};  // nail-start: sc-inner → epidermis-inner`);
             geo.push(`Line(${cConnectLeftUpper})  = {${fo.pNailEnd},   ${sc.pNailEnd}};    // nail-end: finger-outer → sc-inner`);
@@ -480,68 +696,33 @@ const Exporter = (function() {
         let scSurfaceId = null;
         if (hasStratumCorneum) {
             // 1. Stratum Corneum: annular region between finger-outer and sc-inner, excluding nail
-            // Loop traversal (CCW starting at fo.p0deg = 0°):
-            //   Outer FO: nailStartCurve → cConnectRightUpper ↓
-            //   Inner SC: -nailStartCurve → -palmarRecedeCurve → -palmarCoreCurves(reversed)
-            //             → -palmarApproachCurve → -nailEndCurve → -cConnectLeftUpper ↑
-            //   Outer FO: nailEndCurve → palmarApproachCurve → palmarCoreCurves → palmarRecedeCurve
-            const scLoopId = curveLoopId++;
             geo.push('// Stratum Corneum (annular, excluding nail)');
-            geo.push(`Curve Loop(${scLoopId}) = {`);
-            geo.push(`  ${fo.nailStartCurve},        // 0° → nail-start (finger-outer)`);
-            geo.push(`  ${cConnectRightUpper},         // nail-start: finger-outer → sc-inner`);
-            geo.push(`  -${sc.nailStartCurve},         // nail-start → 0° (sc-inner, reversed)`);
-            geo.push(`  -${sc.palmarRecedeCurve},      // 0° → palmar-end (sc-inner, reversed)`);
-            [...sc.palmarCoreCurves].reverse().forEach(cid => geo.push(`  -${cid},`));
-            geo.push(`  -${sc.palmarApproachCurve},    // palmar-start → 180° (sc-inner, reversed)`);
-            geo.push(`  -${sc.nailEndCurve},           // 180° → nail-end (sc-inner, reversed)`);
-            geo.push(`  -${cConnectLeftUpper},          // nail-end: sc-inner → finger-outer (reversed)`);
-            geo.push(`  ${fo.nailEndCurve},            // nail-end → 180° (finger-outer)`);
-            geo.push(`  ${fo.palmarApproachCurve},     // 180° → palmar-start (finger-outer)`);
-            fo.palmarCoreCurves.forEach(cid => geo.push(`  ${cid},`));
-            geo.push(`  ${fo.palmarRecedeCurve}        // palmar-end → 0° (finger-outer, closes loop)`);
-            geo.push('};');
+            const scLoops = pushRingLoops(fo, sc, cConnectRightUpper, cConnectLeftUpper, 'finger-outer', 'sc-inner');
             scSurfaceId = surfaceId++;
-            geo.push(`Plane Surface(${scSurfaceId}) = {${scLoopId}};`);
+            geo.push(`Plane Surface(${scSurfaceId}) = {${scLoops}};`);
             geo.push('');
         }
 
         // 2. Epidermis: annular region between outer boundary and epidermis-inner, excluding nail
         // epOuter is sc-inner, or finger-outer when t_sc = 0.
-        // Loop traversal (CCW starting at epOuter.p0deg = 0°):
-        //   Outer: nailStartCurve → cConnectRightLower ↓
-        //   Inner EP: -nailStartCurve → -palmarRecedeCurve → -palmarCoreCurves(reversed)
-        //             → -palmarApproachCurve → -nailEndCurve → -cConnectLeftLower ↑
-        //   Outer: nailEndCurve → palmarApproachCurve → palmarCoreCurves → palmarRecedeCurve
-        const epidermisLoopId = curveLoopId++;
         geo.push('// Epidermis (annular, excluding nail)');
-        geo.push(`Curve Loop(${epidermisLoopId}) = {`);
-        geo.push(`  ${epOuter.nailStartCurve},          // 0° → nail-start (${epOuterLabel})`);
-        geo.push(`  ${cConnectRightLower},           // nail-start: ${epOuterLabel} → epidermis-inner`);
-        geo.push(`  -${ep.nailStartCurve},           // nail-start → 0° (epidermis-inner, reversed)`);
-        geo.push(`  -${ep.palmarRecedeCurve},        // 0° → palmar-end (epidermis-inner, reversed)`);
-        [...ep.palmarCoreCurves].reverse().forEach(cid => geo.push(`  -${cid},`));
-        geo.push(`  -${ep.palmarApproachCurve},      // palmar-start → 180° (epidermis-inner, reversed)`);
-        geo.push(`  -${ep.nailEndCurve},             // 180° → nail-end (epidermis-inner, reversed)`);
-        geo.push(`  -${cConnectLeftLower},            // nail-end: epidermis-inner → ${epOuterLabel} (reversed)`);
-        geo.push(`  ${epOuter.nailEndCurve},             // nail-end → 180° (${epOuterLabel})`);
-        geo.push(`  ${epOuter.palmarApproachCurve},      // 180° → palmar-start (${epOuterLabel})`);
-        epOuter.palmarCoreCurves.forEach(cid => geo.push(`  ${cid},`));
-        geo.push(`  ${epOuter.palmarRecedeCurve}         // palmar-end → 0° (${epOuterLabel}, closes loop)`);
-        geo.push('};');
+        const epidermisLoops = pushRingLoops(epOuter, ep, cConnectRightLower, cConnectLeftLower, epOuterLabel, 'epidermis-inner');
         const epidermisSurfaceId = surfaceId++;
-        geo.push(`Plane Surface(${epidermisSurfaceId}) = {${epidermisLoopId}};`);
+        geo.push(`Plane Surface(${epidermisSurfaceId}) = {${epidermisLoops}};`);
         geo.push('');
 
         // 3. Dermis: annular region between epidermis-inner and dermis-inner
-        const dermisOuterLoopId = curveLoopId++;
-        const dermisInnerLoopId = curveLoopId++;
-        geo.push('// Dermis');
-        geo.push(`Curve Loop(${dermisOuterLoopId}) = {${ep.allCurves.join(', ')}};  // outer boundary`);
-        geo.push(`Curve Loop(${dermisInnerLoopId}) = {${dermisInnerCurves.join(', ')}};  // inner boundary`);
-        const dermisSurfaceId = surfaceId++;
-        geo.push(`Plane Surface(${dermisSurfaceId}) = {${dermisOuterLoopId}, ${dermisInnerLoopId}};`);
-        geo.push('');
+        let dermisSurfaceId = null;
+        if (hasDermis) {
+            const dermisOuterLoopId = curveLoopId++;
+            const dermisInnerLoopId = curveLoopId++;
+            geo.push('// Dermis');
+            geo.push(`Curve Loop(${dermisOuterLoopId}) = {${ep.allCurves.join(', ')}};  // outer boundary`);
+            geo.push(`Curve Loop(${dermisInnerLoopId}) = {${dermisInnerCurves.join(', ')}};  // inner boundary`);
+            dermisSurfaceId = surfaceId++;
+            geo.push(`Plane Surface(${dermisSurfaceId}) = {${dermisOuterLoopId}, ${dermisInnerLoopId}};`);
+            geo.push('');
+        }
 
         // 4. Subcutaneous: dermis-inner region with bone hole
         const subcutaneousOuterLoopId = curveLoopId++;
@@ -565,27 +746,24 @@ const Exporter = (function() {
         // Loop traversal (CCW starting at fo.pNailStart):
         //   Outer FO: nailCurve1 → nailCurve2 → cConnectLeftUpper ↓ → cConnectLeftLower ↓
         //   Inner EP: -nailCurve2 → -nailCurve1 → -cConnectRightLower ↑ → -cConnectRightUpper ↑
-        const nailLoopId = curveLoopId++;
-        geo.push('// Nail (dorsal cap)');
-        geo.push(`Curve Loop(${nailLoopId}) = {`);
-        geo.push(`  ${fo.nailCurve1},              // nail-start → 90° (finger-outer)`);
-        geo.push(`  ${fo.nailCurve2},              // 90° → nail-end (finger-outer)`);
-        if (hasStratumCorneum) {
-            geo.push(`  ${cConnectLeftUpper},           // nail-end: finger-outer → sc-inner`);
+        let nailSurfaceId = null;
+        if (hasNail) {
+            const nailLoopId = curveLoopId++;
+            geo.push('// Nail (dorsal cap)');
+            pushCurveLoop(nailLoopId, [
+                [fo.nailCurve1, 'nail-start → 90° (finger-outer)'],
+                [fo.nailCurve2, '90° → nail-end (finger-outer)'],
+                [cConnectLeftUpper, 'nail-end: finger-outer → sc-inner'],
+                [cConnectLeftLower, `nail-end: ${epOuterLabel} → epidermis-inner`],
+                [ep.nailCurve2, 'nail-end → 90° (epidermis-inner, reversed)', true],
+                [ep.nailCurve1, '90° → nail-start (epidermis-inner, reversed)', true],
+                [cConnectRightLower, `nail-start: epidermis-inner → ${epOuterLabel} (reversed)`, true],
+                [cConnectRightUpper, 'nail-start: sc-inner → finger-outer (reversed)', true]
+            ]);
+            nailSurfaceId = surfaceId++;
+            geo.push(`Plane Surface(${nailSurfaceId}) = {${nailLoopId}};`);
+            geo.push('');
         }
-        geo.push(`  ${cConnectLeftLower},           // nail-end: ${hasStratumCorneum ? 'sc-inner' : 'finger-outer'} → epidermis-inner`);
-        geo.push(`  -${ep.nailCurve2},              // nail-end → 90° (epidermis-inner, reversed)`);
-        geo.push(`  -${ep.nailCurve1},              // 90° → nail-start (epidermis-inner, reversed)`);
-        if (hasStratumCorneum) {
-            geo.push(`  -${cConnectRightLower},          // nail-start: epidermis-inner → sc-inner (reversed)`);
-            geo.push(`  -${cConnectRightUpper}           // nail-start: sc-inner → finger-outer (reversed, closes loop)`);
-        } else {
-            geo.push(`  -${cConnectRightLower}           // nail-start: epidermis-inner → finger-outer (reversed, closes loop)`);
-        }
-        geo.push('};');
-        const nailSurfaceId = surfaceId++;
-        geo.push(`Plane Surface(${nailSurfaceId}) = {${nailLoopId}};`);
-        geo.push('');
 
         // Physical surfaces (6 tissue layers)
         geo.push('// Physical Surfaces (Tissues)');
@@ -595,22 +773,30 @@ const Exporter = (function() {
             geo.push('// (no Stratum Corneum surface: thickness is 0)');
         }
         geo.push(`Physical Surface("Epidermis", 2) = {${epidermisSurfaceId}};`);
-        geo.push(`Physical Surface("Dermis", 3) = {${dermisSurfaceId}};`);
+        if (hasDermis) {
+            geo.push(`Physical Surface("Dermis", 3) = {${dermisSurfaceId}};`);
+        } else {
+            geo.push('// (no Dermis surface: thickness is 0)');
+        }
         geo.push(`Physical Surface("Subcutaneous", 4) = {${subcutaneousSurfaceId}};`);
         geo.push(`Physical Surface("Bone", 5) = {${boneSurfaceId}};`);
-        geo.push(`Physical Surface("Nail", 6) = {${nailSurfaceId}};`);
+        if (hasNail) {
+            geo.push(`Physical Surface("Nail", 6) = {${nailSurfaceId}};`);
+        } else {
+            geo.push('// (no Nail surface: angular extent is 0)');
+        }
         geo.push('');
 
         // Physical curves (boundaries)
         geo.push('// Physical Curves (Boundaries)');
         geo.push(`Physical Curve("Outer Boundary", 1) = {${fo.allCurves.join(', ')}};`);
         geo.push(`Physical Curve("Bone Boundary", 2) = {${boneCurves.join(', ')}};`);
-        geo.push(`Physical Curve("Nail Bed", 3) = {${ep.nailCurve1}, ${ep.nailCurve2}};  // Epidermis inner dorsal arcs (nail bed)`);
+        if (hasNail) geo.push(`Physical Curve("Nail Bed", 3) = {${ep.nailCurve1}, ${ep.nailCurve2}};  // Epidermis inner dorsal arcs (nail bed)`);
         geo.push('');
 
-        // Mesh-size control: refine near BSpline palmar curves when fingerprint ridges and/or
+        // Mesh-size control: refine near the palmar curves when fingerprint ridges and/or
         // dermal papillae are active; empty entries contribute nothing when the corresponding
-        // boundary has an Ellipse palmarCoreCurve (ridgeHeight=0 / epidermisDermisHeight=0).
+        // boundary is smooth (ridgeHeight=0 / epidermisDermisHeight=0).
         const fineCurveIds = [...fo.refineCurves, ...(sc ? sc.refineCurves : []), ...ep.refineCurves];
 
         const meshLines = generateMeshControlGEO(params.mesh, fineCurveIds);
